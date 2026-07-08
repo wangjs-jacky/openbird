@@ -5,6 +5,7 @@ export default {
     const method = request.method
 
     if (path === "/api/v1/register" && method === "POST") return handleRegister(request, env)
+    if (path === "/api/v1/session" && method === "POST") return handleSessionPublish(request, env)
     if (path === "/api/v1/publish" && method === "POST") {
       const auth = request.headers.get("Authorization")
       if (auth && auth.startsWith("Bearer ob_")) {
@@ -254,6 +255,80 @@ async function allocateGuestSlug(env) {
     if (!existingDoc && !existingGuest) return slug
   }
   return null
+}
+
+async function handleSessionPublish(request, env) {
+  let body
+  try { body = await request.json() } catch {
+    return json({ error: "Invalid request body" }, 400)
+  }
+
+  const { temp, theme, meta, turns } = body
+
+  if (!temp) {
+    return json({ error: "temp must be true for session share" }, 401)
+  }
+
+  if (!Array.isArray(turns) || turns.length === 0) {
+    return json({ error: "Missing turns field" }, 400)
+  }
+
+  const activeTheme = theme === "chat" ? "chat" : "document"
+
+  // 校验每个 turn，并检查单条 markdown 大小上限（256KB，沿用现有约定）
+  const normTurns = []
+  for (const turn of turns) {
+    if (!turn || typeof turn !== "object") {
+      return json({ error: "Invalid turn entry" }, 400)
+    }
+    const role = turn.role === "user" ? "user" : "assistant"
+    const markdown = typeof turn.markdown === "string" ? turn.markdown : ""
+    const markdownBytes = new TextEncoder().encode(markdown).length
+    if (markdownBytes > 262144) {
+      return json({ error: "Markdown too large (max 262144 bytes)" }, 413)
+    }
+    const author = (typeof turn.author === "string" && turn.author.trim())
+      ? turn.author.trim()
+      : (role === "user" ? "你" : "Claude")
+    const tools = Array.isArray(turn.tools) ? turn.tools : []
+    const options = Array.isArray(turn.options) ? turn.options : []
+    normTurns.push({ role, author, markdown, tools, options })
+  }
+
+  const metaObj = (meta && typeof meta === "object") ? meta : {}
+  const title = (typeof metaObj.title === "string" && metaObj.title.trim())
+    ? metaObj.title.trim()
+    : "Shared session"
+
+  const slug = await allocateGuestSlug(env)
+  if (!slug) {
+    return json({ error: "Failed to allocate document slug" }, 503)
+  }
+
+  const html = renderSession({ theme: activeTheme, meta: metaObj, turns: normTurns })
+
+  const htmlBytes = new TextEncoder().encode(html).length
+  if (htmlBytes > 524288) {
+    return json({ error: "Rendered HTML too large (max 524288 bytes)" }, 413)
+  }
+
+  const now = new Date().toISOString()
+  const expiresAt = new Date(Date.now() + 3600000).toISOString()
+
+  const htmlKey = `pages/guest/${slug}/index.html`
+  await env.PAGES.put(htmlKey, html, {
+    httpMetadata: { contentType: "text/html" },
+    customMetadata: { title, slug, guest: "true", kind: "session", createdAt: now, expiresAt }
+  })
+
+  const metaEntry = { slug, title, guest: true, source: "session", kind: "session", createdAt: now, expiresAt, ttlMinutes: 60 }
+  await env.DOCS.put("guest:" + slug, JSON.stringify(metaEntry), { expirationTtl: 3600 })
+
+  const baseUrl = getBaseUrl(request)
+  return json({
+    slug, url: `${baseUrl}/${slug}`,
+    title, expiresAt, ttlMinutes: 60, guest: true
+  }, 201)
 }
 
 async function handleList(request, env) {
@@ -582,6 +657,10 @@ async function allocateSlug(env) {
 }
 
 function renderMarkdown(markdown) {
+  return wrapHtml(renderMarkdownFragment(markdown))
+}
+
+function renderMarkdownFragment(markdown) {
   let result = markdown
 
   const codeBlocks = []
@@ -649,7 +728,125 @@ function renderMarkdown(markdown) {
   result = result.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img src="$2" alt="$1">')
   result = result.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>')
 
-  return wrapHtml(result)
+  return result
+}
+
+// ── 会话 → 语义化 HTML ──────────────────────────────────────────
+// 输出一份 DOM，靠 <body> 的 theme-document / theme-chat class 切换视觉。
+function renderSession({ theme, meta, turns }) {
+  const title = (typeof meta.title === "string" && meta.title.trim()) ? meta.title.trim() : "Shared session"
+  const model = typeof meta.model === "string" ? meta.model : null
+  const source = (typeof meta.source === "string" && meta.source.trim()) ? meta.source.trim() : "Happy"
+  const date = typeof meta.date === "string" ? meta.date : null
+  const turnCount = Number.isFinite(meta.turnCount) ? meta.turnCount : turns.length
+
+  const metaBits = []
+  metaBits.push(`<span class="mi">来源 <b>${escapeHtml(source)}</b></span>`)
+  if (model) metaBits.push(`<span class="sep">/</span><span class="mi">模型 <b>${escapeHtml(model)}</b></span>`)
+  if (date) metaBits.push(`<span class="sep">/</span><span class="mi">${escapeHtml(date)}</span>`)
+  metaBits.push(`<span class="sep">/</span><span class="mi">${escapeHtml(String(turnCount))} 轮对话</span>`)
+
+  const turnsHtml = turns.map(turn => {
+    const role = turn.role === "user" ? "user" : "assistant"
+    const avatarText = role === "user" ? "你" : (turn.author && turn.author[0] ? turn.author[0] : "C")
+    const roleLabel = role === "user" ? "user" : "assistant"
+
+    // 1) tools 折叠块（默认折叠，置于正文之前）
+    let toolsHtml = ""
+    for (const tool of turn.tools) {
+      const tTitle = (tool && typeof tool.title === "string") ? tool.title : "tool"
+      const steps = Array.isArray(tool && tool.steps) ? tool.steps : []
+      const stepsHtml = steps.length
+        ? `<div class="tool-inner">${steps.map(s => escapeHtml(String(s))).join(" · ")}</div>`
+        : ""
+      toolsHtml += `<details class="tool"><summary><span class="tt">tool</span><span class="tool-title">${escapeHtml(tTitle)}</span><span class="chev">▸ ${steps.length} 步</span></summary>${stepsHtml}</details>`
+    }
+
+    // 2) markdown 正文（复用现有 renderMarkdown 管线）
+    const bodyHtml = turn.markdown && turn.markdown.trim()
+      ? renderMarkdownFragment(turn.markdown)
+      : ""
+
+    // 3) options 芯片（置于正文之后）
+    let optsHtml = ""
+    if (turn.options.length) {
+      const chips = turn.options.map(o => {
+        const label = (o && typeof o.label === "string") ? o.label : ""
+        const pick = o && o.selected ? " pick" : ""
+        return `<span class="o${pick}">${escapeHtml(label)}</span>`
+      }).join("")
+      optsHtml = `<div class="opts">${chips}</div>`
+    }
+
+    return `<section class="turn" data-role="${role}">
+  <div class="turn-head">
+    <span class="avatar">${escapeHtml(avatarText)}</span>
+    <span class="who"><b>${escapeHtml(turn.author)}</b><span class="role-label">${roleLabel}</span></span>
+  </div>
+  <div class="turn-body">
+    ${toolsHtml}
+    <div class="markdown">${bodyHtml}</div>
+    ${optsHtml}
+  </div>
+</section>`
+  }).join("\n")
+
+  const header = `<header class="session-head">
+  <span class="badge"><span class="pulse"></span>shared session</span>
+  <h1 class="session-title">${escapeHtml(title)}</h1>
+  <div class="session-meta">${metaBits.join("")}</div>
+</header>`
+
+  const footer = `<footer class="session-foot">
+  <span>via <span class="brand">${escapeHtml(source)}</span> → OpenBird</span>
+  <span>此页 1 小时后过期</span>
+</footer>`
+
+  const toggle = `<div class="theme-toggle" role="group" aria-label="主题切换">
+  <button type="button" data-theme="document">文档</button>
+  <span class="tog-sep">⇄</span>
+  <button type="button" data-theme="chat">聊天</button>
+</div>`
+
+  return wrapSessionHtml({ title, theme, header, toggle, turnsHtml, footer })
+}
+
+function wrapSessionHtml({ title, theme, header, toggle, turnsHtml, footer }) {
+  const bodyClass = theme === "chat" ? "theme-chat" : "theme-document"
+  return `<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(title)} — OpenBird</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,900&family=Newsreader:ital@0;1&family=DM+Sans:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+${SESSION_CSS}
+</style>
+</head>
+<body class="${bodyClass}">
+<div class="wrap">
+${toggle}
+${header}
+<main class="turns">
+${turnsHtml}
+</main>
+${footer}
+</div>
+<script>
+(function(){
+  var body=document.body;
+  var KEY="openbird-session-theme";
+  try{var saved=localStorage.getItem(KEY);if(saved==="chat"||saved==="document"){body.className=saved==="chat"?"theme-chat":"theme-document"}}catch(e){}
+  function sync(){var chat=body.classList.contains("theme-chat");document.querySelectorAll(".theme-toggle button").forEach(function(b){b.classList.toggle("active",b.dataset.theme===(chat?"chat":"document"))})}
+  document.querySelectorAll(".theme-toggle button").forEach(function(b){b.addEventListener("click",function(){var t=b.dataset.theme;body.className=t==="chat"?"theme-chat":"theme-document";try{localStorage.setItem(KEY,t)}catch(e){}sync()})});
+  sync();
+})();
+</script>
+</body>
+</html>`
 }
 
 function wrapHtml(content, title) {
@@ -710,3 +907,202 @@ function generateSlug() {
   while (adj2 === adj1) adj2 = pick(ADJECTIVES)
   return `${adj1}-${adj2}-${pick(NOUNS)}`
 }
+
+// 两套主题共享同一份语义 DOM，靠 body.theme-document / body.theme-chat 切换
+const SESSION_CSS = `
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;-webkit-font-smoothing:antialiased}
+.wrap{margin:0 auto;position:relative}
+.turn-body>.markdown>*:first-child{margin-top:0}
+.markdown img{max-width:100%;height:auto}
+.tool summary::-webkit-details-marker{display:none}
+.tool summary{list-style:none}
+
+/* ── 主题切换钮（两套主题共用骨架，各自覆写配色）── */
+.theme-toggle{position:fixed;top:16px;right:16px;z-index:50;display:inline-flex;align-items:center;
+  gap:6px;padding:5px;border-radius:999px;backdrop-filter:blur(8px);font-size:13px}
+.theme-toggle button{border:0;background:transparent;cursor:pointer;padding:5px 12px;border-radius:999px;
+  font:inherit;font-size:13px;line-height:1;transition:all .18s}
+.theme-toggle .tog-sep{opacity:.5;font-size:12px}
+
+/* ══════════════ 文档风（浅色编辑排版，对齐 v1）══════════════ */
+body.theme-document{
+  --paper:#fbfaf7;--ink:#1c1a17;--muted:#8a847b;--faint:#c9c4ba;--rule:#e9e5dd;
+  --accent:#b0451f;--card:#ffffff;--code-bg:#f6f3ee;
+  background:var(--paper);color:var(--ink);
+  font-family:"DM Sans",sans-serif;line-height:1.72;font-size:17px;
+}
+body.theme-document .wrap{max-width:720px;padding:72px 24px 120px}
+body.theme-document .theme-toggle{background:rgba(255,255,255,.82);border:1px solid var(--rule);
+  box-shadow:0 6px 20px -12px rgba(0,0,0,.3)}
+body.theme-document .theme-toggle button{color:var(--muted)}
+body.theme-document .theme-toggle button.active{background:var(--accent);color:#fff}
+/* header */
+body.theme-document .session-head{margin-bottom:56px}
+body.theme-document .badge{display:inline-flex;align-items:center;gap:8px;font-size:12px;
+  letter-spacing:.14em;text-transform:uppercase;color:var(--accent);font-weight:600;margin-bottom:20px}
+body.theme-document .badge .pulse{width:6px;height:6px;border-radius:50%;background:var(--accent)}
+body.theme-document .session-title{font-family:"Fraunces",serif;font-weight:900;
+  font-size:clamp(34px,6vw,52px);line-height:1.04;letter-spacing:-.01em;margin:0 0 22px}
+body.theme-document .session-meta{display:flex;flex-wrap:wrap;gap:6px 14px;color:var(--muted);
+  font-size:14px;padding-bottom:26px;border-bottom:1px solid var(--rule)}
+body.theme-document .session-meta b{color:var(--ink);font-weight:500}
+body.theme-document .session-meta .sep{color:var(--faint)}
+/* turns */
+body.theme-document .turn{margin:0 0 10px}
+body.theme-document .turn-head{display:flex;align-items:center;gap:10px;margin:38px 0 14px}
+body.theme-document .avatar{width:26px;height:26px;border-radius:7px;display:grid;place-items:center;
+  font-family:"Fraunces",serif;font-weight:600;font-size:14px;color:#fff}
+body.theme-document .turn[data-role="user"] .avatar{background:#3a3632}
+body.theme-document .turn[data-role="assistant"] .avatar{background:var(--accent)}
+body.theme-document .who{font-weight:600;font-size:14px;display:flex;align-items:baseline;gap:8px}
+body.theme-document .who .role-label{color:var(--muted);font-size:13px;font-weight:400}
+body.theme-document .who .role-label::before{content:"· "}
+/* user turn = 引用式排版 */
+body.theme-document .turn[data-role="user"] .markdown{font-family:"Newsreader",serif;font-size:20px;
+  line-height:1.55;color:#38332e;padding-left:36px;border-left:2px solid var(--rule)}
+body.theme-document .turn[data-role="user"] .markdown p{margin:0}
+body.theme-document .markdown p{margin:0 0 18px}
+body.theme-document .markdown h1,body.theme-document .markdown h2,body.theme-document .markdown h3,
+body.theme-document .markdown h4{font-family:"Fraunces",serif;font-weight:600;margin:34px 0 12px}
+body.theme-document .markdown h1{font-size:28px}
+body.theme-document .markdown h2{font-size:24px}
+body.theme-document .markdown h3{font-size:22px}
+body.theme-document .markdown ul,body.theme-document .markdown ol{margin:0 0 20px;padding-left:0;list-style:none}
+body.theme-document .markdown li{position:relative;padding-left:26px;margin:0 0 10px}
+body.theme-document .markdown li::before{content:"";position:absolute;left:4px;top:12px;width:7px;height:7px;
+  border-radius:2px;background:var(--accent);transform:rotate(45deg)}
+body.theme-document .markdown strong{font-weight:600}
+body.theme-document .markdown code{font-family:"JetBrains Mono",monospace;font-size:.85em;
+  background:var(--code-bg);padding:.15em .4em;border-radius:4px}
+body.theme-document .markdown pre{background:#20201d;color:#e8e4da;border-radius:12px;padding:20px 22px;
+  overflow-x:auto;font-family:"JetBrains Mono",monospace;font-size:13.5px;line-height:1.7;margin:0 0 22px;
+  box-shadow:0 12px 30px -18px rgba(0,0,0,.5)}
+body.theme-document .markdown pre code{background:none;padding:0;color:inherit}
+body.theme-document .markdown blockquote{background:var(--card);border:1px solid var(--rule);
+  border-left:3px solid var(--accent);border-radius:10px;padding:14px 18px;margin:0 0 22px;color:#4a453e}
+body.theme-document .markdown img{border-radius:14px;display:block;margin:0 0 8px;
+  box-shadow:0 20px 50px -24px rgba(0,0,0,.35)}
+body.theme-document .markdown table{border-collapse:collapse;width:100%;margin:0 0 20px;font-size:15px}
+body.theme-document .markdown th,body.theme-document .markdown td{border:1px solid var(--rule);padding:.5em .75em}
+body.theme-document .markdown th{background:var(--code-bg)}
+body.theme-document .markdown a{color:var(--accent)}
+body.theme-document .markdown hr{border:0;height:1px;background:var(--rule);margin:32px 0}
+/* tool（浅色，静态折叠观感）*/
+body.theme-document .tool{margin:0 0 22px}
+body.theme-document .tool summary{cursor:pointer;display:flex;align-items:center;gap:10px;font-size:13px;
+  color:var(--muted);padding:9px 14px;background:var(--card);border:1px solid var(--rule);border-radius:9px}
+body.theme-document .tool .tt{font-family:"JetBrains Mono",monospace;font-size:11.5px;color:var(--accent);
+  background:#f4e9e3;padding:2px 7px;border-radius:5px;letter-spacing:.02em;text-transform:uppercase}
+body.theme-document .tool .chev{margin-left:auto;color:var(--faint);font-family:"JetBrains Mono",monospace;font-size:11px}
+body.theme-document .tool .tool-inner{padding:10px 14px;color:var(--muted);font-size:13px;
+  font-family:"JetBrains Mono",monospace}
+/* options */
+body.theme-document .opts{display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 22px}
+body.theme-document .opts .o{font-size:14px;padding:8px 15px;border:1px solid var(--rule);border-radius:999px;
+  background:var(--card);color:#443f39}
+body.theme-document .opts .o.pick{border-color:var(--accent);color:var(--accent);background:#faf1ec;font-weight:500}
+/* footer */
+body.theme-document .session-foot{margin-top:64px;padding-top:24px;border-top:1px solid var(--rule);
+  display:flex;justify-content:space-between;align-items:center;color:var(--faint);font-size:13px}
+body.theme-document .session-foot .brand{font-family:"Fraunces",serif;font-weight:600;color:var(--muted)}
+
+/* ══════════════ 聊天风（深色 Terminal Noir，对齐 v2）══════════════ */
+body.theme-chat{
+  --bg:#0a0a0b;--panel:#131316;--line:rgba(255,255,255,.07);--text:#e7e7ea;--muted:#7c7c88;
+  --faint:#4a4a55;--green:#00ff88;--green-dim:rgba(0,255,136,.12);--amber:#ffb800;--blue:#00d4ff;
+  background:var(--bg);color:var(--text);font-family:"Space Grotesk",sans-serif;
+  font-size:15.5px;line-height:1.6;
+  background-image:radial-gradient(circle at 50% -10%,rgba(0,255,136,.05),transparent 55%),
+    linear-gradient(rgba(255,255,255,.015) 1px,transparent 1px),
+    linear-gradient(90deg,rgba(255,255,255,.015) 1px,transparent 1px);
+  background-size:auto,32px 32px,32px 32px;background-attachment:fixed;
+}
+body.theme-chat .wrap{max-width:760px;padding:44px 20px 100px}
+body.theme-chat .theme-toggle{background:rgba(19,19,22,.8);border:1px solid var(--line);
+  font-family:"JetBrains Mono",monospace}
+body.theme-chat .theme-toggle button{color:var(--muted)}
+body.theme-chat .theme-toggle button.active{background:var(--green-dim);color:var(--green);
+  box-shadow:0 0 14px -6px var(--green)}
+/* header */
+body.theme-chat .session-head{border:1px solid var(--line);border-radius:16px;
+  background:linear-gradient(180deg,var(--panel),#0e0e10);padding:26px 26px 22px;margin-bottom:36px;
+  position:relative;overflow:hidden}
+body.theme-chat .session-head::before{content:"";position:absolute;inset:0;background:
+  repeating-linear-gradient(0deg,transparent,transparent 3px,rgba(255,255,255,.012) 3px,rgba(255,255,255,.012) 4px);
+  pointer-events:none}
+body.theme-chat .badge{display:inline-flex;align-items:center;gap:7px;font-family:"JetBrains Mono",monospace;
+  font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--green);padding:4px 10px;
+  border:1px solid var(--green-dim);border-radius:6px;background:var(--green-dim);margin-bottom:16px;position:relative}
+body.theme-chat .badge .pulse{width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 8px var(--green)}
+body.theme-chat .session-title{font-size:clamp(24px,4.5vw,34px);font-weight:700;letter-spacing:-.02em;
+  margin:0 0 14px;line-height:1.12;position:relative}
+body.theme-chat .session-meta{display:flex;flex-wrap:wrap;gap:6px 14px;font-family:"JetBrains Mono",monospace;
+  font-size:12px;color:var(--muted);position:relative}
+body.theme-chat .session-meta b{color:var(--text);font-weight:500}
+body.theme-chat .session-meta .sep{color:var(--faint)}
+/* message rows */
+body.theme-chat .turn{display:grid;grid-template-columns:34px 1fr;gap:14px;margin:0 0 26px}
+body.theme-chat .turn-head{display:contents}
+body.theme-chat .avatar{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;
+  font-weight:700;font-family:"JetBrains Mono",monospace;font-size:13px;grid-row:1;grid-column:1}
+body.theme-chat .turn[data-role="user"] .avatar{background:#26262c;color:#c9c9d2;border:1px solid var(--line)}
+body.theme-chat .turn[data-role="assistant"] .avatar{background:var(--green-dim);color:var(--green);
+  border:1px solid rgba(0,255,136,.25);box-shadow:0 0 16px -4px rgba(0,255,136,.4)}
+body.theme-chat .who{font-family:"JetBrains Mono",monospace;font-size:12px;color:var(--muted);
+  margin-bottom:8px;display:flex;align-items:center;gap:8px;grid-row:1;grid-column:2}
+body.theme-chat .who b{color:var(--text);font-weight:500}
+body.theme-chat .who .role-label::before{content:"· "}
+body.theme-chat .turn-body{grid-row:2;grid-column:2}
+/* bubble：正文 markdown 作为气泡 */
+body.theme-chat .turn-body .markdown{background:var(--panel);border:1px solid var(--line);
+  border-radius:4px 14px 14px 14px;padding:14px 18px}
+body.theme-chat .turn[data-role="user"] .turn-body .markdown{background:#17171b;border-color:rgba(255,255,255,.05)}
+body.theme-chat .markdown p{margin:0 0 12px}
+body.theme-chat .markdown p:last-child{margin-bottom:0}
+body.theme-chat .markdown h1,body.theme-chat .markdown h2,body.theme-chat .markdown h3,
+body.theme-chat .markdown h4{font-size:15px;color:var(--green);margin:18px 0 10px;font-weight:600;
+  font-family:"JetBrains Mono",monospace;letter-spacing:.01em}
+body.theme-chat .markdown h1::before,body.theme-chat .markdown h2::before,
+body.theme-chat .markdown h3::before,body.theme-chat .markdown h4::before{content:"# ";color:var(--faint)}
+body.theme-chat .markdown ul,body.theme-chat .markdown ol{margin:0 0 14px;padding-left:0;list-style:none}
+body.theme-chat .markdown li{position:relative;padding-left:22px;margin:0 0 8px}
+body.theme-chat .markdown li::before{content:"▸";position:absolute;left:2px;color:var(--green);font-size:12px;top:2px}
+body.theme-chat .markdown strong{color:#fff;font-weight:600}
+body.theme-chat .markdown code{font-family:"JetBrains Mono",monospace;font-size:.86em;background:#000;
+  color:var(--amber);padding:.12em .4em;border-radius:4px;border:1px solid var(--line)}
+body.theme-chat .markdown pre{background:#050506;border:1px solid var(--line);border-radius:12px;
+  padding:16px 18px;overflow-x:auto;font-family:"JetBrains Mono",monospace;font-size:13px;line-height:1.65;
+  margin:0 0 14px;color:#c8c8d0}
+body.theme-chat .markdown pre code{background:none;padding:0;border:0;color:inherit}
+body.theme-chat .markdown blockquote{background:var(--green-dim);border:1px solid rgba(0,255,136,.2);
+  border-radius:10px;padding:12px 15px;margin:0 0 14px;color:#bfe9d2}
+body.theme-chat .markdown img{border-radius:12px;display:block;border:1px solid var(--line);margin:0 0 8px}
+body.theme-chat .markdown table{border-collapse:collapse;width:100%;margin:0 0 14px;font-size:13.5px}
+body.theme-chat .markdown th,body.theme-chat .markdown td{border:1px solid var(--line);padding:.4em .6em}
+body.theme-chat .markdown th{background:#0d0d0f;color:var(--green)}
+body.theme-chat .markdown a{color:var(--blue)}
+body.theme-chat .markdown hr{border:0;height:1px;background:var(--line);margin:20px 0}
+/* tool：可折叠 pill */
+body.theme-chat .tool{margin:0 0 14px}
+body.theme-chat .tool summary{cursor:pointer;display:flex;align-items:center;gap:10px;
+  font-family:"JetBrains Mono",monospace;font-size:12px;color:var(--muted);padding:9px 14px;background:#000;
+  border:1px solid var(--line);border-radius:8px;transition:border-color .15s}
+body.theme-chat .tool summary:hover{border-color:rgba(0,255,136,.3)}
+body.theme-chat .tool .tt{color:var(--amber);letter-spacing:.06em;text-transform:none}
+body.theme-chat .tool .chev{margin-left:auto;color:var(--faint)}
+body.theme-chat .tool .tool-inner{padding:12px 14px;border:1px solid var(--line);border-top:none;
+  border-radius:0 0 8px 8px;font-family:"JetBrains Mono",monospace;font-size:12px;color:var(--faint);background:#0d0d0f}
+/* options */
+body.theme-chat .opts{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 2px}
+body.theme-chat .opts .o{font-family:"JetBrains Mono",monospace;font-size:13px;padding:8px 14px;
+  border:1px solid var(--line);border-radius:8px;background:#0d0d0f;color:var(--muted)}
+body.theme-chat .opts .o.pick{border-color:var(--green);color:var(--green);background:var(--green-dim);
+  box-shadow:0 0 14px -6px var(--green)}
+/* footer */
+body.theme-chat .session-foot{margin-top:56px;padding-top:22px;border-top:1px solid var(--line);
+  display:flex;justify-content:space-between;align-items:center;font-family:"JetBrains Mono",monospace;
+  font-size:12px;color:var(--faint)}
+body.theme-chat .session-foot .brand{color:var(--green)}
+`
