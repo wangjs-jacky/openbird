@@ -777,7 +777,13 @@ function renderMarkdownFragment(markdown) {
   const codeBlocks = []
   result = result.replace(/```([\s\S]*?)```/g, (_, code) => {
     const placeholder = `%%CODEBLOCK_${codeBlocks.length}%%`
-    codeBlocks.push(code)
+    // 剥掉 fence 的信息串（语言标识），例如 ```bash / ```json 的第一行
+    // 只在存在换行时剥（真正的多行围栏），避免误伤单行 ```code``` 。
+    const nl = code.indexOf('\n')
+    const stripped = (nl !== -1 && /^[^\s`]*$/.test(code.slice(0, nl).trim()))
+      ? code.slice(nl + 1)
+      : code
+    codeBlocks.push(stripped)
     return placeholder
   })
 
