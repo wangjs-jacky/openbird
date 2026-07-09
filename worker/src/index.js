@@ -11,7 +11,7 @@ export default {
     const method = request.method
 
     if (path === "/api/v1/register" && method === "POST") return handleRegister(request, env)
-    if (path === "/api/v1/session" && method === "POST") return handleSessionPublish(request, env)
+    if (path === "/api/v1/transcript" && method === "POST") return handleTranscriptPublish(request, env)
     if (path === "/api/v1/publish" && method === "POST") {
       const auth = request.headers.get("Authorization")
       if (auth && auth.startsWith("Bearer ob_")) {
@@ -22,6 +22,7 @@ export default {
     if (path === "/api/v1/documents" && method === "GET") return handleList(request, env)
     if (path === "/api/v1/documents" && method === "DELETE") return handleRemove(request, env)
     if (path === "/api/v1/upload-image" && method === "POST") return handleUploadImage(request, env)
+    if (path === "/api/v1/transcript-image" && method === "POST") return handleTranscriptImage(request, env)
     if (path === "/api/v1/account" && method === "PUT") return handleUpdateAccount(request, env)
     if (path === "/api/v1/login" && method === "GET") return handleLoginPage(request, env)
     if (path === "/api/v1/login" && method === "POST") return handleLoginSubmit(request, env)
@@ -263,55 +264,54 @@ async function allocateGuestSlug(env) {
   return null
 }
 
-async function handleSessionPublish(request, env) {
+// 通用 transcript 发布：只认「带角色的 markdown 消息列表」这一通用信封，
+// 不认识任何 Happy 概念（工具、选项等）。Happy 把 tools/options 自行序列化进
+// message.markdown 的 :::details / :::choices 通用块里。
+async function handleTranscriptPublish(request, env) {
   let body
   try { body = await request.json() } catch {
     return json({ error: "Invalid request body" }, 400)
   }
 
-  const { temp, theme, meta, turns } = body
+  const { temp, theme, meta, messages } = body
 
   if (!temp) {
-    return json({ error: "temp must be true for session share" }, 401)
+    return json({ error: "temp must be true for transcript share" }, 401)
   }
 
-  if (!Array.isArray(turns) || turns.length === 0) {
-    return json({ error: "Missing turns field" }, 400)
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return json({ error: "Missing messages field" }, 400)
   }
 
   const activeTheme = theme === "chat" ? "chat" : "document"
 
-  // 校验每个 turn，并检查单条 markdown 大小上限（256KB，沿用现有约定）
-  const normTurns = []
-  for (const turn of turns) {
-    if (!turn || typeof turn !== "object") {
-      return json({ error: "Invalid turn entry" }, 400)
+  // 校验每条 message，并检查单条 markdown 大小上限（256KB，沿用现有约定）
+  const normMessages = []
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") {
+      return json({ error: "Invalid message entry" }, 400)
     }
-    const role = turn.role === "user" ? "user" : "assistant"
-    const markdown = typeof turn.markdown === "string" ? turn.markdown : ""
+    const role = (typeof msg.role === "string" && msg.role.trim()) ? msg.role.trim() : "assistant"
+    const markdown = typeof msg.markdown === "string" ? msg.markdown : ""
     const markdownBytes = new TextEncoder().encode(markdown).length
     if (markdownBytes > 262144) {
       return json({ error: "Markdown too large (max 262144 bytes)" }, 413)
     }
-    const author = (typeof turn.author === "string" && turn.author.trim())
-      ? turn.author.trim()
-      : (role === "user" ? "你" : "Claude")
-    const tools = Array.isArray(turn.tools) ? turn.tools : []
-    const options = Array.isArray(turn.options) ? turn.options : []
-    normTurns.push({ role, author, markdown, tools, options })
+    const name = (typeof msg.name === "string" && msg.name.trim()) ? msg.name.trim() : null
+    normMessages.push({ role, name, markdown })
   }
 
   const metaObj = (meta && typeof meta === "object") ? meta : {}
   const title = (typeof metaObj.title === "string" && metaObj.title.trim())
     ? metaObj.title.trim()
-    : "Shared session"
+    : "Shared transcript"
 
   const slug = await allocateGuestSlug(env)
   if (!slug) {
     return json({ error: "Failed to allocate document slug" }, 503)
   }
 
-  const html = renderSession({ theme: activeTheme, meta: metaObj, turns: normTurns })
+  const html = renderTranscript({ theme: activeTheme, meta: metaObj, messages: normMessages })
 
   const htmlBytes = new TextEncoder().encode(html).length
   if (htmlBytes > 524288) {
@@ -324,10 +324,10 @@ async function handleSessionPublish(request, env) {
   const htmlKey = `pages/guest/${slug}/index.html`
   await env.PAGES.put(htmlKey, html, {
     httpMetadata: { contentType: "text/html" },
-    customMetadata: { title, slug, guest: "true", kind: "session", createdAt: now, expiresAt }
+    customMetadata: { title, slug, guest: "true", kind: "transcript", createdAt: now, expiresAt }
   })
 
-  const metaEntry = { slug, title, guest: true, source: "session", kind: "session", createdAt: now, expiresAt, ttlMinutes: 60 }
+  const metaEntry = { slug, title, guest: true, source: "transcript", kind: "transcript", createdAt: now, expiresAt, ttlMinutes: 60 }
   await env.DOCS.put("guest:" + slug, JSON.stringify(metaEntry), { expirationTtl: 3600 })
 
   const baseUrl = getBaseUrl(request)
@@ -613,19 +613,108 @@ async function handleUploadImage(request, env) {
   return json({ url: `${baseUrl}/${key}` }, 201)
 }
 
+// Guest 图片上传端点：无需登录（分享场景），供 transcript 图片同源托管用。
+// 接收原始图片字节（Content-Type: application/octet-stream），mime 从 X-Image-Type 读。
+// 存到 IMAGES R2；无 R2 时回退 PAGES_KV（key 前缀区分，仿 kvPagesAdapter 思路）。
+async function handleTranscriptImage(request, env) {
+  const ALLOWED_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"])
+  const EXT_MAP = { "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp", "image/svg+xml": ".svg" }
+  const MAX_BYTES = 5 * 1024 * 1024
+
+  let mime = (request.headers.get("X-Image-Type") || "").trim().toLowerCase()
+  if (!mime) {
+    const ct = (request.headers.get("Content-Type") || "").trim().toLowerCase()
+    // 若客户端直接用图片 mime 作为 Content-Type，也接受
+    if (ct.startsWith("image/")) mime = ct.split(";")[0].trim()
+  }
+  if (!ALLOWED_TYPES.has(mime)) {
+    return json({ error: `Unsupported image type: ${mime || "unknown"}` }, 400)
+  }
+
+  let buffer
+  try {
+    buffer = await request.arrayBuffer()
+  } catch {
+    return json({ error: "Invalid image body" }, 400)
+  }
+  if (!buffer || buffer.byteLength === 0) {
+    return json({ error: "Empty image body" }, 400)
+  }
+  if (buffer.byteLength > MAX_BYTES) {
+    return json({ error: "Image too large (max 5 MB)" }, 413)
+  }
+
+  const ext = EXT_MAP[mime]
+  const key = `images/guest/${randomHex(16)}${ext}`
+  const store = imagesStore(env)
+  await store.put(key, buffer, mime)
+
+  const baseUrl = getBaseUrl(request)
+  return json({ url: `${baseUrl}/${key}` }, 201)
+}
+
+// IMAGES 存储：有 R2（env.IMAGES）用 R2；否则回退到 KV（env.PAGES_KV），
+// KV 里以 img: 前缀区分，值存 base64 + contentType（KV 只存文本）。
+function imagesStore(env) {
+  if (env.IMAGES) {
+    return {
+      async put(key, buffer, contentType) {
+        await env.IMAGES.put(key, buffer, { httpMetadata: { contentType } })
+      },
+      async get(key) {
+        const obj = await env.IMAGES.get(key)
+        if (!obj) return null
+        return { body: obj.body, contentType: obj.httpMetadata?.contentType || "application/octet-stream" }
+      }
+    }
+  }
+  const kv = env.PAGES_KV
+  return {
+    async put(key, buffer, contentType) {
+      if (!kv) throw new Error("No image storage backend (IMAGES/PAGES_KV) bound")
+      const b64 = bytesToBase64(new Uint8Array(buffer))
+      await kv.put("img:" + key, JSON.stringify({ contentType, data: b64 }))
+    },
+    async get(key) {
+      if (!kv) return null
+      const raw = await kv.get("img:" + key)
+      if (!raw) return null
+      const { contentType, data } = JSON.parse(raw)
+      return { body: base64ToBytes(data), contentType: contentType || "application/octet-stream" }
+    }
+  }
+}
+
 async function serveImage(path, env) {
   const key = path.slice(1)
-  const obj = await env.IMAGES.get(key)
+  const store = imagesStore(env)
+  const obj = await store.get(key)
   if (!obj) {
     return new Response("Not Found", { status: 404 })
   }
 
   return new Response(obj.body, {
     headers: {
-      "Content-Type": obj.httpMetadata?.contentType || "application/octet-stream",
+      "Content-Type": obj.contentType || "application/octet-stream",
       "Cache-Control": "public, max-age=31536000, immutable"
     }
   })
+}
+
+function bytesToBase64(bytes) {
+  let binary = ""
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk))
+  }
+  return btoa(binary)
+}
+
+function base64ToBytes(b64) {
+  const binary = atob(b64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes
 }
 
 async function serveNamespacedPage(path, env) {
@@ -688,7 +777,24 @@ function renderMarkdownFragment(markdown) {
   const codeBlocks = []
   result = result.replace(/```([\s\S]*?)```/g, (_, code) => {
     const placeholder = `%%CODEBLOCK_${codeBlocks.length}%%`
-    codeBlocks.push(code)
+    // 剥掉 fence 的信息串（语言标识），例如 ```bash / ```json 的第一行
+    // 只在存在换行时剥（真正的多行围栏），避免误伤单行 ```code``` 。
+    const nl = code.indexOf('\n')
+    const stripped = (nl !== -1 && /^[^\s`]*$/.test(code.slice(0, nl).trim()))
+      ? code.slice(nl + 1)
+      : code
+    codeBlocks.push(stripped)
+    return placeholder
+  })
+
+  // 通用容器块 :::xxx … ::: （在其它 markdown 处理前先提取为占位符，避免被后续正则破坏）
+  // 支持 :::details 标题 / :::choices；未识别的 :::xxx 按普通文本降级。
+  const containerBlocks = []
+  result = result.replace(/^:::(\S+)([^\n]*)\n([\s\S]*?)^:::[ \t]*$/gm, (whole, kind, arg, inner) => {
+    const rendered = renderContainerBlock(kind, arg.trim(), inner)
+    if (rendered === null) return whole // 未识别：原样保留，走普通文本
+    const placeholder = `%%CONTAINER_${containerBlocks.length}%%`
+    containerBlocks.push(rendered)
     return placeholder
   })
 
@@ -744,6 +850,10 @@ function renderMarkdownFragment(markdown) {
     return `<pre><code>${escapeHtml(code.trim())}</code></pre>`
   })
 
+  result = result.replace(/<p>%%CONTAINER_(\d+)%%<\/p>|%%CONTAINER_(\d+)%%/g, (_, a, b) => {
+    return containerBlocks[parseInt(a != null ? a : b)]
+  })
+
   result = result.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
   result = result.replace(/\*(.+?)\*/g, "<em>$1</em>")
   result = result.replace(/`([^`]+)`/g, "<code>$1</code>")
@@ -753,74 +863,76 @@ function renderMarkdownFragment(markdown) {
   return result
 }
 
+// 通用容器块渲染。返回 HTML 字符串；未识别的 kind 返回 null（调用方原样降级为文本）。
+function renderContainerBlock(kind, arg, inner) {
+  if (kind === "details") {
+    const summary = arg || "详情"
+    const innerHtml = inner.trim() ? renderMarkdownFragment(inner) : ""
+    return `<details class="ct-details"><summary>${escapeHtml(summary)}</summary><div class="ct-details-body">${innerHtml}</div></details>`
+  }
+  if (kind === "choices") {
+    // 解析 - [x] / - [ ] 列表项为芯片
+    const chips = []
+    const lines = inner.split(/\r?\n/)
+    for (const line of lines) {
+      const m = line.match(/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/)
+      if (!m) continue
+      const picked = m[1].toLowerCase() === "x"
+      const label = m[2].trim()
+      chips.push(`<span class="ch${picked ? " pick" : ""}">${escapeHtml(label)}</span>`)
+    }
+    if (!chips.length) return null
+    return `<div class="ct-choices">${chips.join("")}</div>`
+  }
+  return null
+}
+
 // ── 会话 → 语义化 HTML ──────────────────────────────────────────
 // 输出一份 DOM，靠 <body> 的 theme-document / theme-chat class 切换视觉。
-function renderSession({ theme, meta, turns }) {
-  const title = (typeof meta.title === "string" && meta.title.trim()) ? meta.title.trim() : "Shared session"
-  const model = typeof meta.model === "string" ? meta.model : null
-  const source = (typeof meta.source === "string" && meta.source.trim()) ? meta.source.trim() : "Happy"
-  const date = typeof meta.date === "string" ? meta.date : null
-  const turnCount = Number.isFinite(meta.turnCount) ? meta.turnCount : turns.length
+function renderTranscript({ theme, meta, messages }) {
+  const title = (typeof meta.title === "string" && meta.title.trim()) ? meta.title.trim() : "Shared transcript"
+  const subtitle = (typeof meta.subtitle === "string" && meta.subtitle.trim()) ? meta.subtitle.trim() : null
+  const source = (typeof meta.source === "string" && meta.source.trim()) ? meta.source.trim() : null
+  const date = (typeof meta.date === "string" && meta.date.trim()) ? meta.date.trim() : null
+  const count = Number.isFinite(meta.count) ? meta.count : messages.length
 
   const metaBits = []
-  metaBits.push(`<span class="mi">来源 <b>${escapeHtml(source)}</b></span>`)
-  if (model) metaBits.push(`<span class="sep">/</span><span class="mi">模型 <b>${escapeHtml(model)}</b></span>`)
-  if (date) metaBits.push(`<span class="sep">/</span><span class="mi">${escapeHtml(date)}</span>`)
-  metaBits.push(`<span class="sep">/</span><span class="mi">${escapeHtml(String(turnCount))} 轮对话</span>`)
+  if (source) metaBits.push(`<span class="mi">来源 <b>${escapeHtml(source)}</b></span>`)
+  if (subtitle) metaBits.push(`${metaBits.length ? '<span class="sep">/</span>' : ""}<span class="mi"><b>${escapeHtml(subtitle)}</b></span>`)
+  if (date) metaBits.push(`${metaBits.length ? '<span class="sep">/</span>' : ""}<span class="mi">${escapeHtml(date)}</span>`)
+  metaBits.push(`${metaBits.length ? '<span class="sep">/</span>' : ""}<span class="mi">${escapeHtml(String(count))} 条消息</span>`)
 
-  const turnsHtml = turns.map(turn => {
-    const role = turn.role === "user" ? "user" : "assistant"
-    const avatarText = role === "user" ? "你" : (turn.author && turn.author[0] ? turn.author[0] : "C")
-    const roleLabel = role === "user" ? "user" : "assistant"
+  const messagesHtml = messages.map(msg => {
+    const role = msg.role
+    const isUser = role === "user"
+    const dataRole = isUser ? "user" : "assistant"
+    const displayName = msg.name || (isUser ? "你" : (role === "assistant" ? "Claude" : role))
+    const avatarText = displayName && displayName[0] ? displayName[0] : (isUser ? "你" : "C")
 
-    // 1) tools 折叠块（默认折叠，置于正文之前）
-    let toolsHtml = ""
-    for (const tool of turn.tools) {
-      const tTitle = (tool && typeof tool.title === "string") ? tool.title : "tool"
-      const steps = Array.isArray(tool && tool.steps) ? tool.steps : []
-      const stepsHtml = steps.length
-        ? `<div class="tool-inner">${steps.map(s => escapeHtml(String(s))).join(" · ")}</div>`
-        : ""
-      toolsHtml += `<details class="tool"><summary><span class="tt">tool</span><span class="tool-title">${escapeHtml(tTitle)}</span><span class="chev">▸ ${steps.length} 步</span></summary>${stepsHtml}</details>`
-    }
-
-    // 2) markdown 正文（复用现有 renderMarkdown 管线）
-    const bodyHtml = turn.markdown && turn.markdown.trim()
-      ? renderMarkdownFragment(turn.markdown)
+    const bodyHtml = msg.markdown && msg.markdown.trim()
+      ? renderMarkdownFragment(msg.markdown)
       : ""
 
-    // 3) options 芯片（置于正文之后）
-    let optsHtml = ""
-    if (turn.options.length) {
-      const chips = turn.options.map(o => {
-        const label = (o && typeof o.label === "string") ? o.label : ""
-        const pick = o && o.selected ? " pick" : ""
-        return `<span class="o${pick}">${escapeHtml(label)}</span>`
-      }).join("")
-      optsHtml = `<div class="opts">${chips}</div>`
-    }
-
-    return `<section class="turn" data-role="${role}">
+    return `<section class="turn" data-role="${escapeHtml(dataRole)}">
   <div class="turn-head">
     <span class="avatar">${escapeHtml(avatarText)}</span>
-    <span class="who"><b>${escapeHtml(turn.author)}</b><span class="role-label">${roleLabel}</span></span>
+    <span class="who"><b>${escapeHtml(displayName)}</b><span class="role-label">${escapeHtml(role)}</span></span>
   </div>
   <div class="turn-body">
-    ${toolsHtml}
     <div class="markdown">${bodyHtml}</div>
-    ${optsHtml}
   </div>
 </section>`
   }).join("\n")
 
+  const brand = source || "OpenBird"
   const header = `<header class="session-head">
-  <span class="badge"><span class="pulse"></span>shared session</span>
+  <span class="badge"><span class="pulse"></span>shared transcript</span>
   <h1 class="session-title">${escapeHtml(title)}</h1>
   <div class="session-meta">${metaBits.join("")}</div>
 </header>`
 
   const footer = `<footer class="session-foot">
-  <span>via <span class="brand">${escapeHtml(source)}</span> → OpenBird</span>
+  <span>via <span class="brand">${escapeHtml(brand)}</span> → OpenBird</span>
   <span>此页 1 小时后过期</span>
 </footer>`
 
@@ -830,7 +942,7 @@ function renderSession({ theme, meta, turns }) {
   <button type="button" data-theme="chat">聊天</button>
 </div>`
 
-  return wrapSessionHtml({ title, theme, header, toggle, turnsHtml, footer })
+  return wrapSessionHtml({ title, theme, header, toggle, turnsHtml: messagesHtml, footer })
 }
 
 function wrapSessionHtml({ title, theme, header, toggle, turnsHtml, footer }) {
@@ -938,8 +1050,8 @@ body{margin:0;-webkit-font-smoothing:antialiased}
 .wrap{margin:0 auto;position:relative}
 .turn-body>.markdown>*:first-child{margin-top:0}
 .markdown img{max-width:100%;height:auto}
-.tool summary::-webkit-details-marker{display:none}
-.tool summary{list-style:none}
+.ct-details>summary::-webkit-details-marker{display:none}
+.ct-details>summary{list-style:none}
 
 /* ── 主题切换钮（两套主题共用骨架，各自覆写配色）── */
 .theme-toggle{position:fixed;top:16px;right:16px;z-index:50;display:inline-flex;align-items:center;
@@ -997,11 +1109,14 @@ body.theme-document .markdown li::before{content:"";position:absolute;left:4px;t
   border-radius:2px;background:var(--accent);transform:rotate(45deg)}
 body.theme-document .markdown strong{font-weight:600}
 body.theme-document .markdown code{font-family:"JetBrains Mono",monospace;font-size:.85em;
-  background:var(--code-bg);padding:.15em .4em;border-radius:4px}
-body.theme-document .markdown pre{background:#20201d;color:#e8e4da;border-radius:12px;padding:20px 22px;
-  overflow-x:auto;font-family:"JetBrains Mono",monospace;font-size:13.5px;line-height:1.7;margin:0 0 22px;
-  box-shadow:0 12px 30px -18px rgba(0,0,0,.5)}
-body.theme-document .markdown pre code{background:none;padding:0;color:inherit}
+  background:var(--code-bg);padding:.15em .4em;border-radius:4px;
+  word-break:break-word;overflow-wrap:break-word}
+body.theme-document .markdown pre{background:#20201d;color:#e8e4da;border-radius:12px;padding:18px 20px;
+  overflow-x:auto;max-width:100%;font-family:"JetBrains Mono",monospace;font-size:13.5px;line-height:1.7;
+  margin:0 0 22px;box-shadow:0 12px 30px -18px rgba(0,0,0,.5);
+  -webkit-overflow-scrolling:touch;tab-size:2;-moz-tab-size:2}
+body.theme-document .markdown pre code{display:block;background:none;padding:0;color:inherit;
+  font-size:inherit;white-space:pre;word-break:normal;overflow-wrap:normal;border:0}
 body.theme-document .markdown blockquote{background:var(--card);border:1px solid var(--rule);
   border-left:3px solid var(--accent);border-radius:10px;padding:14px 18px;margin:0 0 22px;color:#4a453e}
 body.theme-document .markdown img{border-radius:14px;display:block;margin:0 0 8px;
@@ -1011,20 +1126,24 @@ body.theme-document .markdown th,body.theme-document .markdown td{border:1px sol
 body.theme-document .markdown th{background:var(--code-bg)}
 body.theme-document .markdown a{color:var(--accent)}
 body.theme-document .markdown hr{border:0;height:1px;background:var(--rule);margin:32px 0}
-/* tool（浅色，静态折叠观感）*/
-body.theme-document .tool{margin:0 0 22px}
-body.theme-document .tool summary{cursor:pointer;display:flex;align-items:center;gap:10px;font-size:13px;
-  color:var(--muted);padding:9px 14px;background:var(--card);border:1px solid var(--rule);border-radius:9px}
-body.theme-document .tool .tt{font-family:"JetBrains Mono",monospace;font-size:11.5px;color:var(--accent);
-  background:#f4e9e3;padding:2px 7px;border-radius:5px;letter-spacing:.02em;text-transform:uppercase}
-body.theme-document .tool .chev{margin-left:auto;color:var(--faint);font-family:"JetBrains Mono",monospace;font-size:11px}
-body.theme-document .tool .tool-inner{padding:10px 14px;color:var(--muted);font-size:13px;
-  font-family:"JetBrains Mono",monospace}
-/* options */
-body.theme-document .opts{display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 22px}
-body.theme-document .opts .o{font-size:14px;padding:8px 15px;border:1px solid var(--rule);border-radius:999px;
+/* :::details 折叠块（浅色：低调折叠条）*/
+body.theme-document .ct-details{margin:0 0 22px;border:1px solid var(--rule);border-radius:9px;
+  background:var(--card);overflow:hidden}
+body.theme-document .ct-details>summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:10px;
+  font-size:14px;font-weight:500;color:#443f39;padding:11px 15px}
+body.theme-document .ct-details>summary::-webkit-details-marker{display:none}
+body.theme-document .ct-details>summary::before{content:"▸";color:var(--accent);font-size:12px;transition:transform .18s}
+body.theme-document .ct-details[open]>summary::before{transform:rotate(90deg)}
+body.theme-document .ct-details[open]>summary{border-bottom:1px solid var(--rule)}
+body.theme-document .ct-details-body{padding:14px 16px}
+body.theme-document .ct-details-body>*:first-child{margin-top:0}
+body.theme-document .ct-details-body>*:last-child{margin-bottom:0}
+/* :::choices 芯片（浅色：胶囊芯片）*/
+body.theme-document .ct-choices{display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 22px}
+body.theme-document .ct-choices .ch{font-size:14px;padding:8px 15px;border:1px solid var(--rule);border-radius:999px;
   background:var(--card);color:#443f39}
-body.theme-document .opts .o.pick{border-color:var(--accent);color:var(--accent);background:#faf1ec;font-weight:500}
+body.theme-document .ct-choices .ch.pick{border-color:var(--accent);color:var(--accent);background:#faf1ec;font-weight:500}
+body.theme-document .ct-choices .ch.pick::before{content:"✓ ";font-weight:600}
 /* footer */
 body.theme-document .session-foot{margin-top:64px;padding-top:24px;border-top:1px solid var(--rule);
   display:flex;justify-content:space-between;align-items:center;color:var(--faint);font-size:13px}
@@ -1065,7 +1184,7 @@ body.theme-chat .session-meta{display:flex;flex-wrap:wrap;gap:6px 14px;font-fami
 body.theme-chat .session-meta b{color:var(--text);font-weight:500}
 body.theme-chat .session-meta .sep{color:var(--faint)}
 /* message rows */
-body.theme-chat .turn{display:grid;grid-template-columns:34px 1fr;gap:14px;margin:0 0 26px}
+body.theme-chat .turn{display:grid;grid-template-columns:34px minmax(0,1fr);gap:14px;margin:0 0 26px}
 body.theme-chat .turn-head{display:contents}
 body.theme-chat .avatar{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;
   font-weight:700;font-family:"JetBrains Mono",monospace;font-size:13px;grid-row:1;grid-column:1}
@@ -1076,10 +1195,10 @@ body.theme-chat .who{font-family:"JetBrains Mono",monospace;font-size:12px;color
   margin-bottom:8px;display:flex;align-items:center;gap:8px;grid-row:1;grid-column:2}
 body.theme-chat .who b{color:var(--text);font-weight:500}
 body.theme-chat .who .role-label::before{content:"· "}
-body.theme-chat .turn-body{grid-row:2;grid-column:2}
+body.theme-chat .turn-body{grid-row:2;grid-column:2;min-width:0}
 /* bubble：正文 markdown 作为气泡 */
 body.theme-chat .turn-body .markdown{background:var(--panel);border:1px solid var(--line);
-  border-radius:4px 14px 14px 14px;padding:14px 18px}
+  border-radius:4px 14px 14px 14px;padding:14px 18px;min-width:0;overflow:hidden}
 body.theme-chat .turn[data-role="user"] .turn-body .markdown{background:#17171b;border-color:rgba(255,255,255,.05)}
 body.theme-chat .markdown p{margin:0 0 12px}
 body.theme-chat .markdown p:last-child{margin-bottom:0}
@@ -1093,11 +1212,14 @@ body.theme-chat .markdown li{position:relative;padding-left:22px;margin:0 0 8px}
 body.theme-chat .markdown li::before{content:"▸";position:absolute;left:2px;color:var(--green);font-size:12px;top:2px}
 body.theme-chat .markdown strong{color:#fff;font-weight:600}
 body.theme-chat .markdown code{font-family:"JetBrains Mono",monospace;font-size:.86em;background:#000;
-  color:var(--amber);padding:.12em .4em;border-radius:4px;border:1px solid var(--line)}
+  color:var(--amber);padding:.12em .4em;border-radius:4px;border:1px solid var(--line);
+  word-break:break-word;overflow-wrap:break-word}
 body.theme-chat .markdown pre{background:#050506;border:1px solid var(--line);border-radius:12px;
-  padding:16px 18px;overflow-x:auto;font-family:"JetBrains Mono",monospace;font-size:13px;line-height:1.65;
-  margin:0 0 14px;color:#c8c8d0}
-body.theme-chat .markdown pre code{background:none;padding:0;border:0;color:inherit}
+  padding:15px 16px;overflow-x:auto;max-width:100%;font-family:"JetBrains Mono",monospace;font-size:13px;
+  line-height:1.65;margin:0 0 14px;color:#c8c8d0;
+  -webkit-overflow-scrolling:touch;tab-size:2;-moz-tab-size:2}
+body.theme-chat .markdown pre code{display:block;background:none;padding:0;border:0;color:inherit;
+  font-size:inherit;white-space:pre;word-break:normal;overflow-wrap:normal}
 body.theme-chat .markdown blockquote{background:var(--green-dim);border:1px solid rgba(0,255,136,.2);
   border-radius:10px;padding:12px 15px;margin:0 0 14px;color:#bfe9d2}
 body.theme-chat .markdown img{border-radius:12px;display:block;border:1px solid var(--line);margin:0 0 8px}
@@ -1106,22 +1228,28 @@ body.theme-chat .markdown th,body.theme-chat .markdown td{border:1px solid var(-
 body.theme-chat .markdown th{background:#0d0d0f;color:var(--green)}
 body.theme-chat .markdown a{color:var(--blue)}
 body.theme-chat .markdown hr{border:0;height:1px;background:var(--line);margin:20px 0}
-/* tool：可折叠 pill */
-body.theme-chat .tool{margin:0 0 14px}
-body.theme-chat .tool summary{cursor:pointer;display:flex;align-items:center;gap:10px;
-  font-family:"JetBrains Mono",monospace;font-size:12px;color:var(--muted);padding:9px 14px;background:#000;
-  border:1px solid var(--line);border-radius:8px;transition:border-color .15s}
-body.theme-chat .tool summary:hover{border-color:rgba(0,255,136,.3)}
-body.theme-chat .tool .tt{color:var(--amber);letter-spacing:.06em;text-transform:none}
-body.theme-chat .tool .chev{margin-left:auto;color:var(--faint)}
-body.theme-chat .tool .tool-inner{padding:12px 14px;border:1px solid var(--line);border-top:none;
-  border-radius:0 0 8px 8px;font-family:"JetBrains Mono",monospace;font-size:12px;color:var(--faint);background:#0d0d0f}
-/* options */
-body.theme-chat .opts{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 2px}
-body.theme-chat .opts .o{font-family:"JetBrains Mono",monospace;font-size:13px;padding:8px 14px;
+/* :::details 折叠块（终端风：可折叠块）*/
+body.theme-chat .ct-details{margin:0 0 14px;border:1px solid var(--line);border-radius:8px;
+  background:#0d0d0f;overflow:hidden}
+body.theme-chat .ct-details>summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:10px;
+  font-family:"JetBrains Mono",monospace;font-size:12px;color:var(--muted);padding:10px 14px;background:#000;
+  transition:border-color .15s}
+body.theme-chat .ct-details>summary::-webkit-details-marker{display:none}
+body.theme-chat .ct-details>summary::before{content:"▸";color:var(--green);font-size:12px;transition:transform .18s}
+body.theme-chat .ct-details[open]>summary::before{transform:rotate(90deg)}
+body.theme-chat .ct-details>summary:hover{color:var(--green)}
+body.theme-chat .ct-details[open]>summary{border-bottom:1px solid var(--line)}
+body.theme-chat .ct-details-body{padding:13px 15px;font-size:14px}
+body.theme-chat .ct-details-body>*:first-child{margin-top:0}
+body.theme-chat .ct-details-body>*:last-child{margin-bottom:0}
+/* :::choices 芯片（终端风：霓虹选中芯片）*/
+body.theme-chat .ct-choices{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 14px}
+body.theme-chat .ct-choices .ch{font-family:"JetBrains Mono",monospace;font-size:13px;padding:8px 14px;
   border:1px solid var(--line);border-radius:8px;background:#0d0d0f;color:var(--muted)}
-body.theme-chat .opts .o.pick{border-color:var(--green);color:var(--green);background:var(--green-dim);
+body.theme-chat .ct-choices .ch.pick{border-color:var(--green);color:var(--green);background:var(--green-dim);
   box-shadow:0 0 14px -6px var(--green)}
+body.theme-chat .ct-choices .ch.pick::before{content:"[x] "}
+body.theme-chat .ct-choices .ch:not(.pick)::before{content:"[ ] ";color:var(--faint)}
 /* footer */
 body.theme-chat .session-foot{margin-top:56px;padding-top:22px;border-top:1px solid var(--line);
   display:flex;justify-content:space-between;align-items:center;font-family:"JetBrains Mono",monospace;
