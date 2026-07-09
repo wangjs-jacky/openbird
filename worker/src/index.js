@@ -1,5 +1,11 @@
 export default {
   async fetch(request, env) {
+    // 存储降级：有 R2（env.PAGES）用 R2；否则回退到 KV（env.PAGES_KV）。
+    // 生产绑定 R2，行为完全不变；免费额度/无 R2 环境可只绑 PAGES_KV 跑通。
+    if (!env.PAGES && env.PAGES_KV) {
+      env = { ...env, PAGES: kvPagesAdapter(env.PAGES_KV) }
+    }
+
     const url = new URL(request.url)
     const path = url.pathname
     const method = request.method
@@ -527,6 +533,22 @@ async function handleLoginSubmit(request, env) {
   await env.USERS.put("apikey:" + keyHash, JSON.stringify({ userId: user.id, createdAt: now }))
 
   return json({ userId: user.id, apiKey })
+}
+
+// KV 适配成 R2 的最小子集（get/put/delete），用于无 R2 时存取页面 HTML。
+function kvPagesAdapter(kv) {
+  return {
+    async get(key) {
+      const value = await kv.get(key)
+      return value === null ? null : { body: value }
+    },
+    async put(key, value) {
+      await kv.put(key, value)
+    },
+    async delete(key) {
+      await kv.delete(key)
+    }
+  }
 }
 
 async function servePage(slug, env) {
